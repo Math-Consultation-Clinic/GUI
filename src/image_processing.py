@@ -130,7 +130,7 @@ def highlight_boundary(img: Image.Image, mask: Image.Image, width=1, classes=1, 
         img (_type_): _description_
     """
     class_dct.update({0:0})
-    mask_arr = np.asarray(mask, dtype=np.uint8)
+    mask_arr = np.asarray(mask, dtype=np.int32)
 
     f = lambda x: class_dct[x]
     f = np.vectorize(f)

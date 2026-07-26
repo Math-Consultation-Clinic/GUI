@@ -8,6 +8,8 @@ from csbdeep.utils import normalize
 from markdown import Markdown
 
 import datetime
+import threading
+import time
 import tkinter as tk
 from tkinter.filedialog import askopenfilename, askopenfilenames, askdirectory
 import json
@@ -26,7 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from model import ModelAPI
+from model import ModelAPI, CellposeAPI
 
 import tempfile
 import cv2
@@ -787,6 +789,30 @@ def get_model_path(relative_path):
             print(f"Using bundled model path: {model_path}")
     return model_path
 
+def find_cellpose_weights(folder):
+    """Automatically find the Cellpose weights file inside a folder."""
+    known_extensions = {'.torch', '.pth', '.pkl', '.cpkl'}
+    skip_extensions = {'.json', '.csv', '.png', '.jpg', '.jpeg', '.txt', '.log', '.md'}
+    skip_names = {'config.json'}
+
+    candidates = []
+    for f in os.listdir(folder):
+        full_path = os.path.join(folder, f)
+        if not os.path.isfile(full_path):
+            continue
+        if f in skip_names:
+            continue
+
+        ext = Path(f).suffix.lower()
+        if ext in skip_extensions:
+            continue
+        if ext in known_extensions:
+            return full_path
+        if 'weight' in f.lower() or ext == '':
+            candidates.append(full_path)
+
+    return candidates[0] if candidates else None
+
 def get_annotation_path(relative_path):
     """Helper function to get annotation path with environment variable support"""
     annotation_path = Path(relative_path)
@@ -852,10 +878,17 @@ class OysterPage(Page):
             SettingsWindow._settings['csv_path'] = ''
         
         self.model_select = self.add_input(DropdownBox, text="Model Select", dropdowns=[
+            "0-2mm model",
             "2-4mm model",
             "4-6mm model",
-            "choose a model from folder"
+            "Cellpose 0-2mm",
+            "Select a Model from Folder"
         ])
+        self.cellpose_diameter = self.add_input(LabelBox, text='Cellpose diameter')
+        self.cellpose_flow = self.add_input(LabelBox, text='Flow threshold')
+        self.cellpose_cellprob = self.add_input(LabelBox, text='Cellprob threshold')
+        self.cellpose_min_size = self.add_input(LabelBox, text='Min size')
+        self.cellpose_gpu = self.add_input(DropdownBox, text='Cellpose device', dropdowns=['CPU', 'GPU'])
         # Give the Model Select column a higher weight and minsize to prevent shrinking
         self.top_frame.columnconfigure(0, weight=3, minsize=180)
         
@@ -866,7 +899,7 @@ class OysterPage(Page):
         self.add_input(LabelBox, text='Slide + Seed Weight (g)')
        
         # Add the settings buttons in a single row
-        self.predict_button = self.add_settings(IOButton, text='Predict Brood Count', command=self.get_prediction, disable_during_run=True)
+        self.predict_button = self.add_settings(IOButton, text='Predict Brood Count', command=self.start_prediction, disable_during_run=True)
         self.add_settings(IOButton, text='Append to CSV File', command=self.load_csv)
         self.add_settings(IOButton, text='Predict all and Export', command=self.to_csv, disable_during_run=True)
         self.add_settings(IOButton, text='Settings', command=self.open_settings)
@@ -876,6 +909,15 @@ class OysterPage(Page):
         self.model_error_label = self.add_output(ErrorLabel, text='')
         self.progress_bar = self.add_output(ProgressBar)
         self.progress = 100
+        self._persistent_model_settings = {}
+        self._persistent_widgets = [
+            self.model_select,
+            self.cellpose_diameter,
+            self.cellpose_flow,
+            self.cellpose_cellprob,
+            self.cellpose_min_size,
+            self.cellpose_gpu,
+        ]
         
         self.predict_button.bind_out(self.predict_counter)
         
@@ -886,42 +928,134 @@ class OysterPage(Page):
                 self.model_error_label.push(None)
         self.model_select.menu_var.trace_add('write', clear_error_on_select)
         
+    def save_frame(self):
+        # Capture persistent settings before base class pops widget values
+        if hasattr(self, '_persistent_widgets'):
+            for widget in self._persistent_widgets:
+                val = widget.value
+                if val is not None:
+                    self._persistent_model_settings[id(widget)] = val
+        super().save_frame()
+
     def get_prediction(self, img_pointer=None, auto_export=True):
-        # Hide error label by default
+        return self._run_prediction(img_pointer, auto_export)
+
+    def start_prediction(self, img_pointer=None, auto_export=True):
         self.model_error_label.push(None)
-        
+
         if img_pointer is None:
             img_pointer = self.image_pointer
-        
-        if len(self.images) == 0  or img_pointer >= len(self.images) or img_pointer < 0:
+
+        if len(self.images) == 0 or img_pointer >= len(self.images) or img_pointer < 0:
             return 0
-        
+
+        self._pred_running = True
+        self._pred_result = None
+        self._pred_start = time.time()
+        self._pred_progress = 0
+        self.progress_bar.push(0)
+        self.predict_button.button.config(state='disabled')
+
+        def progress_callback(value, message=""):
+            self._pred_progress = value
+
+        def run():
+            try:
+                self._pred_result = self._run_prediction(img_pointer, auto_export, progress_callback=progress_callback)
+            except Exception as e:
+                self._pred_result = None
+                self.model_error_label.push(str(e))
+            finally:
+                self._pred_running = False
+
+        threading.Thread(target=run, daemon=True).start()
+        self._poll_prediction(img_pointer, auto_export)
+        return 0
+
+    def _run_prediction(self, img_pointer=None, auto_export=True, progress_callback=None):
+        self.model_error_label.push(None)
+
+        if img_pointer is None:
+            img_pointer = self.image_pointer
+
+        if len(self.images) == 0 or img_pointer >= len(self.images) or img_pointer < 0:
+            return 0
+
         model_path = self.model_select.value
         if model_path is None:
             self.model_error_label.push('Please select a model before predicting.')
             return 0
         classes = 1  # Default value
+        use_cellpose = False
         if model_path == '2-4mm model':
             model_path = get_model_path('models/oyster_2-4mm')
         elif model_path == '4-6mm model':
             model_path = get_model_path('models/oyster_4-6mm')
-        elif model_path == 'choose a model from folder':
-            model_path = get_model_path(askdirectory(title='Please select a model directory'))
+        elif model_path == 'Cellpose 0-2mm':
+            folder = get_model_path('models/oyster_cellpose_0-2mm')
+            model_path = find_cellpose_weights(folder)
+            if not model_path:
+                self.model_error_label.push('Cellpose 0-2mm model not found.')
+                return 0
+            use_cellpose = True
+        elif model_path == '0-2mm model':
+            model_path = get_model_path('models/oyster_0-2mm')
+        elif model_path == 'Select a Model from Folder':
+            model_path = askdirectory(title='Please select a model directory')
+            if not model_path:
+                self.model_error_label.push('Please select a model directory.')
+                return 0
         else:
             self.model_error_label.push('Please select a model before predicting.')
             return 0
-        
-        # Always use img_pointer for image and annotation
-        with Image.open(self.images.paths[img_pointer]) as img:  
-            annotate = self.settings['toggles']['annotate-default']
-            api = ModelAPI(model_path, img, classes, annotate)   
-            count, annotation = api.get()
 
-        # Determine where to save annotations
+        def parse_float(value, default):
+            try:
+                return float(value)
+            except Exception:
+                return default
+
+        def parse_int(value, default):
+            try:
+                return int(float(value))
+            except Exception:
+                return default
+
+        with Image.open(self.images.paths[img_pointer]) as img_file:
+            img = img_file.copy()
+
+        annotate = self.settings['toggles']['annotate-default']
+        if use_cellpose:
+            diameter = parse_float(self.cellpose_diameter.value, 30.0)
+            flow_threshold = parse_float(self.cellpose_flow.value, 0.4)
+            cellprob_threshold = parse_float(self.cellpose_cellprob.value, -0.5)
+            min_size = parse_int(self.cellpose_min_size.value, 5)
+            gpu = True if self.cellpose_gpu.value == 'GPU' else False
+            api = CellposeAPI(
+                model_path,
+                img,
+                annotate=annotate,
+                gpu=gpu,
+                diameter=diameter,
+                flow_threshold=flow_threshold,
+                cellprob_threshold=cellprob_threshold,
+                min_size=min_size,
+                channel_axis=-1,
+                progress_callback=progress_callback,
+            )
+        else:
+            api = ModelAPI(model_path, img, classes, annotate)
+
+        return api.get()
+
+    def _finalize_prediction(self, img_pointer, result, auto_export=True):
+        if not result:
+            return 0
+
+        count, annotation = result
         if annotation:
             anno_dir = self.settings['annotation_path']
             if self.settings['toggles']['autosave-image-default']:
-                # Prompt user for annotation directory on first use
                 if not anno_dir:
                     selected = askdirectory(
                         initialdir=get_annotation_path('annotations'),
@@ -929,17 +1063,13 @@ class OysterPage(Page):
                     )
                     if selected:
                         anno_dir = selected
-                        # Persist choice
                         SettingsWindow._settings['annotation_path'] = anno_dir
                         self.settings_obj.write_user_settings()
-                # Build full annotation file path
                 if anno_dir:
                     annotation_fp = os.path.join(anno_dir, f"oysterannotation{img_pointer}.png")
                 else:
-                    # Fallback to persistent annotations folder
                     fallback_dir = get_output_dir('annotations')
                     annotation_fp = os.path.join(fallback_dir, f"oysterannotation{img_pointer}.png")
-                # Save the annotation image
                 try:
                     os.makedirs(os.path.dirname(annotation_fp), exist_ok=True)
                     annotation.save(fp=annotation_fp)
@@ -947,17 +1077,33 @@ class OysterPage(Page):
                     print(f"Warning: Could not save annotation: {str(e)}")
         else:
             annotation_fp = None
+
         self.brood_count_dict[img_pointer] = count
         self.set_prediction_image(img_pointer, annotation_fp)
-        
-        # Auto-export to CSV only if enabled and this call allows it
+
         if auto_export and self.settings['toggles']['excel-default']:
             self.to_csv(predict_all=False)
-        
+
         if self.settings['toggles']['clear-excel-default']:
             self.excel_obj = OysterExcel()
-            
+
+        self.predict_counter.push(count)
         return count
+
+    def _poll_prediction(self, img_pointer, auto_export):
+        if self._pred_running:
+            elapsed = int(time.time() - self._pred_start)
+            progress = getattr(self, '_pred_progress', 0)
+            progress = max(0, min(100, progress))
+            self.progress_bar.push(progress)
+            self.after(500, lambda: self._poll_prediction(img_pointer, auto_export))
+            return
+
+        self.progress_bar.push(100)
+        self.predict_button.button.config(state='normal')
+        if self._pred_result:
+            self._finalize_prediction(img_pointer, self._pred_result, auto_export)
+        return
     
     def open_help(self):
         def on_destroy(event):
@@ -975,6 +1121,13 @@ class OysterPage(Page):
     
     def write_frame(self):
         super().write_frame()
+        if hasattr(self, '_persistent_widgets'):
+            is_new_image = self.image_pointer not in self.top_frame_saves
+            if is_new_image and hasattr(self, '_persistent_widgets'):
+                for widget in self._persistent_widgets:
+                    saved_val = self._persistent_model_settings.get(id(widget))
+                    if saved_val is not None:
+                        widget.push(saved_val)
         if hasattr(self, 'progress_bar'):
             self.progress_bar.push(self.progress)
     
@@ -1095,6 +1248,8 @@ class DevisionPage(Page):
         self.settings = self.settings_obj.settings
         self.model_names = ['Frog Egg Counter', 
                             'Xenopus 4 Class Counter',
+                            'Cellpose model from Folder',
+                            'StarDist model from Folder',
                             'Select a Model from Folder'
                            ]
         self.progress = 100
@@ -1103,6 +1258,11 @@ class DevisionPage(Page):
         self.model_select = self.add_input(DropdownBox, text='Select a Model Below', dropdowns=self.model_names)
         
         self.predict_button: IOButton = self.add_settings(IOButton, text='Predict and Annotate', command=self.get_prediction, disable_during_run=True)
+        self.cellpose_diameter = self.add_input(LabelBox, text='Cellpose diameter')
+        self.cellpose_flow = self.add_input(LabelBox, text='Flow threshold')
+        self.cellpose_cellprob = self.add_input(LabelBox, text='Cellprob threshold')
+        self.cellpose_min_size = self.add_input(LabelBox, text='Min size')
+        self.cellpose_gpu = self.add_input(DropdownBox, text='Cellpose device', dropdowns=['CPU', 'GPU'])
         self.add_settings(IOButton, text='Export to CSV', command=self.to_csv)
         self.add_settings(IOButton, text='Predict All', command=self.predict_all, disable_during_run=True)
         self.add_settings(IOButton, text='Settings', command=self.open_settings)
@@ -1149,6 +1309,7 @@ class DevisionPage(Page):
             return 0
                 
         model_str = self.model_select.value
+        use_cellpose = False
         if model_str == self.model_names[1]:
             model_dir = get_model_path('models/xenopus-4-class-v2')
             classes = 4
@@ -1156,16 +1317,64 @@ class DevisionPage(Page):
             model_dir = get_model_path('models/frog-egg-counter')
             classes = 1
         elif model_str == self.model_names[2]:
-            model_dir = get_model_path(askdirectory(title='Please select a model directory'))
+            model_dir = askopenfilename(
+                title='Please select a Cellpose model file',
+                filetypes=[('Cellpose model files', '*.torch *.pth *.pkl *.cpkl'), ('All files', '*.*')]
+            )
+            if not model_dir:
+                self.model_error_label.push('Please select a Cellpose model file.')
+                return 0
+            use_cellpose = True
             classes = 1
-
+        elif model_str == self.model_names[3]:
+            model_dir = askdirectory(title='Please select a StarDist model directory')
+            if not model_dir:
+                self.model_error_label.push('Please select a StarDist model directory.')
+                return 0
+            classes = 1
+        elif model_str == self.model_names[4]:
+            model_dir = askdirectory(title='Please select a Stardist model directory')
+            if not model_dir:
+                self.model_error_label.push('Please select a model directory.')
+                return 0
+            classes = 1
         else:
             self.model_error_label.push('Failed to load model: Please select a valid model.')
             return 0
+
+        def parse_float(value, default):
+            try:
+                return float(value)
+            except Exception:
+                return default
+
+        def parse_int(value, default):
+            try:
+                return int(float(value))
+            except Exception:
+                return default
         
         with Image.open(self.images.paths[img_pointer]) as img:
             annotate = self.settings['toggles']['annotate-default']
-            api = ModelAPI(model_dir, img, classes, annotate)
+            if use_cellpose:
+                diameter = parse_float(self.cellpose_diameter.value, 30.0)
+                flow_threshold = parse_float(self.cellpose_flow.value, 0.4)
+                cellprob_threshold = parse_float(self.cellpose_cellprob.value, -0.5)
+                min_size = parse_int(self.cellpose_min_size.value, 5)
+                gpu = True if self.cellpose_gpu.value == 'GPU' else False
+                api = CellposeAPI(
+                    model_dir,
+                    img,
+                    annotate=annotate,
+                    gpu=gpu,
+                    diameter=diameter,
+                    flow_threshold=flow_threshold,
+                    cellprob_threshold=cellprob_threshold,
+                    min_size=min_size,
+                    channel_axis=-1,
+                )
+            else:
+                api = ModelAPI(model_dir, img, classes, annotate)
             count, annotation = api.get()
         
         if annotation:
