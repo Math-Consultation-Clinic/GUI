@@ -4,10 +4,19 @@ from PIL import Image
 import numpy as np
 from csbdeep.utils import normalize
 import os
+import sys
 from importlib import import_module
 import pandas as pd
 from tqdm import tqdm
 from image_processing import highlight_boundary
+
+# When bundled as a PyInstaller executable, stdout/stderr may be None.
+# Redirect them to os.devnull so tqdm and other print-based code do not fail.
+if getattr(sys, 'frozen', False):
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, 'w')
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, 'w')
 
 try:
     from cellpose import models as cellpose_models
